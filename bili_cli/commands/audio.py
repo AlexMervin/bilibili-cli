@@ -25,9 +25,25 @@ def _sanitize_filename(title: str) -> str:
 @click.option("--segment", "-s", default=25, type=click.IntRange(5, 300),
               help="每段时长（秒），默认 25。")
 @click.option("--no-split", is_flag=True, help="不切分，直接保存完整音频文件。")
+@click.option("--page", "-p", default=None, type=click.IntRange(1),
+              help="分P页码（从 1 开始；默认读取 URL 中的 ?p=N 或第 1P）。")
+@click.option(
+    "--quality",
+    "-q",
+    type=click.Choice(["auto", "64k", "132k", "192k", "best"]),
+    default="auto",
+    help="音频码率上限（默认 auto：切分模式用 64k，--no-split 用 best）。",
+)
 @click.option("--output", "-o", default=None, type=click.Path(),
               help=f"输出目录（默认 {DEFAULT_TMP_DIR}/{{title}}/）。")
-def audio(bv_or_url: str, segment: int, no_split: bool, output: str | None):
+def audio(
+    bv_or_url: str,
+    segment: int,
+    no_split: bool,
+    page: int | None,
+    quality: str,
+    output: str | None,
+):
     """下载视频音频并切分为 ASR-ready WAV 片段。
 
     默认输出到 /tmp/bilibili-cli/{title}/ 目录，
@@ -38,36 +54,75 @@ def audio(bv_or_url: str, segment: int, no_split: bool, output: str | None):
       bili audio BV1ABcsztEcY                  # 下载并切分
       bili audio BV1ABcsztEcY --segment 60     # 每段 60 秒
       bili audio BV1ABcsztEcY --no-split       # 保存完整 m4a
+      bili audio BV1ABcsztEcY -p 2 --no-split  # 下载第 2P 完整音频
       bili audio BV1ABcsztEcY -o ~/data/       # 自定义输出目录
     """
     from .. import client
 
     bvid = extract_bvid_or_exit(bv_or_url)
+    resolved_page = page if page is not None else (client.extract_page(bv_or_url) or 1)
 
     # 1. Get video info for title
     cred = get_credential(mode="optional")
     info = run_or_exit(client.get_video_info(bvid, credential=cred), "获取视频信息")
     title = info.get("title", bvid)
-    duration = info.get("duration", 0)
+    expected_duration = int(info.get("duration", 0) or 0)
+    pages_meta = info.get("pages")
+    if isinstance(pages_meta, list) and 1 <= resolved_page <= len(pages_meta):
+        part_duration = pages_meta[resolved_page - 1].get("duration")
+        if isinstance(part_duration, int) and part_duration > 0:
+            expected_duration = part_duration
     safe_title = _sanitize_filename(title)
+    file_stem = f"{safe_title}_P{resolved_page}" if resolved_page > 1 else safe_title
 
-    console.print(f"[bold]🎵 {title}[/bold]  ({_format_time(duration)})")
+    page_suffix = f" [P{resolved_page}]" if resolved_page > 1 else ""
+    console.print(f"[bold]🎵 {title}{page_suffix}[/bold]  ({_format_time(expected_duration)})")
 
-    # 2. Get audio stream URL
+    # 2. Resolve audio quality ceiling & fetch stream URLs (with CDN mirrors)
+    effective_quality = ("best" if no_split else "64k") if quality == "auto" else quality
+    max_quality = client.AUDIO_QUALITY_MAP[effective_quality]
+
     console.print("[dim]获取音频流地址...[/dim]")
-    audio_url = run_or_exit(client.get_audio_url(bvid, credential=cred), "获取音频流")
+    stream_info = run_or_exit(
+        client.get_audio_stream_info(bvid, credential=cred, page=resolved_page, max_quality=max_quality),
+        "获取音频流",
+    )
+
+    if stream_info.is_preview or (
+        expected_duration > 60
+        and stream_info.timelength_ms is not None
+        and stream_info.timelength_ms > 0
+        and (stream_info.timelength_ms / 1000.0) < expected_duration * 0.8
+        and (expected_duration - stream_info.timelength_ms / 1000.0) > 30
+    ):
+        stream_sec = int((stream_info.timelength_ms or 0) // 1000)
+        console.print(
+            f"[yellow]⚠️  当前获取到的流时长（{_format_time(stream_sec)}）明显短于视频时长"
+            f"（{_format_time(expected_duration)}），可能是未登录试看流或大会员专属内容。"
+            "建议先执行 bili login 登录后重试。[/yellow]"
+        )
 
     # 3. Determine output directory
     if output:
         out_dir = os.path.expanduser(output)
     else:
-        out_dir = os.path.join(DEFAULT_TMP_DIR, safe_title)
+        out_dir = os.path.join(DEFAULT_TMP_DIR, file_stem)
 
     if no_split:
-        # Download full audio without splitting
-        out_file = os.path.join(out_dir, f"{safe_title}.m4a")
+        # Download full audio without splitting, then remux into standard M4A if PyAV is installed
+        os.makedirs(out_dir, exist_ok=True)
+        out_file = os.path.join(out_dir, f"{file_stem}.m4a")
+        tmp_path = os.path.join(out_dir, f"_{file_stem}_raw.m4s")
         console.print("[dim]下载音频中...[/dim]")
-        nbytes = run_or_exit(client.download_audio(audio_url, out_file), "下载音频")
+        nbytes = run_or_exit(client.download_audio(stream_info.urls, tmp_path), "下载音频")
+
+        if os.path.exists(tmp_path):
+            if client.remux_to_m4a(tmp_path, out_file):
+                os.unlink(tmp_path)
+                nbytes = os.path.getsize(out_file)
+            else:
+                os.replace(tmp_path, out_file)
+
         size_mb = nbytes / (1024 * 1024)
         console.print(f"[green]✅ 音频已保存: {out_file} ({size_mb:.1f} MB)[/green]")
     else:
@@ -76,7 +131,7 @@ def audio(bv_or_url: str, segment: int, no_split: bool, output: str | None):
         tmp_path = os.path.join(out_dir, "_raw.m4s")
 
         console.print("[dim]下载音频中...[/dim]")
-        nbytes = run_or_exit(client.download_audio(audio_url, tmp_path), "下载音频")
+        nbytes = run_or_exit(client.download_audio(stream_info.urls, tmp_path), "下载音频")
         size_mb = nbytes / (1024 * 1024)
         console.print(f"[dim]下载完成 ({size_mb:.1f} MB)，切分中...[/dim]")
 

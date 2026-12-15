@@ -70,9 +70,14 @@ def clear_credential():
     return auth.clear_credential()
 
 
-def qr_login():
+def qr_login(use_tv: bool = False):
     """Return login coroutine for QR login flow."""
-    return auth.qr_login()
+    return auth.qr_login(use_tv=use_tv)
+
+
+def import_credential(**kwargs):
+    """Return coroutine for importing manual cookies/SESSDATA credential."""
+    return auth.import_credential(**kwargs)
 
 
 def print_login_required(message: str | None = None):

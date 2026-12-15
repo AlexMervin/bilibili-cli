@@ -73,6 +73,28 @@ def test_login_unexpected_error_shows_friendly_message(runner):
         assert "登录失败: boom" in result.output
 
 
+def test_login_tv_option_forwards_use_tv(runner):
+    with patch("bili_cli.commands.common.qr_login", new_callable=AsyncMock) as mock_qr:
+        result = runner.invoke(cli, ["login", "--tv"])
+        assert result.exit_code == 0
+        mock_qr.assert_awaited_once_with(use_tv=True)
+
+
+def test_login_cookie_import_succeeds(runner):
+    fake_cred = MagicMock(sessdata="s", bili_jct="j")
+    with patch("bili_cli.commands.common.import_credential", new_callable=AsyncMock, return_value=fake_cred) as mock_imp:
+        result = runner.invoke(cli, ["login", "--cookie", "SESSDATA=s; bili_jct=j"])
+        assert result.exit_code == 0
+        assert "凭证导入成功" in result.output
+        mock_imp.assert_awaited_once()
+
+
+def test_login_rejects_multiple_manual_sources(runner):
+    result = runner.invoke(cli, ["login", "--cookie", "SESSDATA=s", "--sessdata", "s"])
+    assert result.exit_code != 0
+    assert "不能同时指定多个手动导入来源" in result.output
+
+
 def test_whoami_not_logged_in(runner):
     with patch("bili_cli.commands.common.get_credential", return_value=None):
         result = runner.invoke(cli, ["whoami"])
@@ -242,6 +264,23 @@ def test_video_subtitle_error_is_nonfatal(runner, mock_video_info):
         result = runner.invoke(cli, ["video", "BV1test123", "--subtitle"])
         assert result.exit_code == 0
         assert "获取字幕失败" in result.output
+
+
+def test_video_forwards_page_from_url_and_explicit_flag_overrides(runner, mock_video_info):
+    with patch("bili_cli.commands.common.get_credential", return_value=None), \
+         patch("bili_cli.client.get_video_info", new_callable=AsyncMock, return_value=mock_video_info), \
+         patch("bili_cli.client.get_video_subtitle", new_callable=AsyncMock, return_value=("sub", [])) as mock_sub:
+        res1 = runner.invoke(cli, ["video", "https://www.bilibili.com/video/BV1ABcsztEcY?p=3", "--subtitle"])
+        assert res1.exit_code == 0
+        mock_sub.assert_awaited_once_with("BV1ABcsztEcY", credential=None, page=3)
+
+        mock_sub.reset_mock()
+        res2 = runner.invoke(
+            cli,
+            ["video", "https://www.bilibili.com/video/BV1ABcsztEcY?p=3", "--page", "5", "--subtitle"],
+        )
+        assert res2.exit_code == 0
+        mock_sub.assert_awaited_once_with("BV1ABcsztEcY", credential=None, page=5)
 
 
 def test_video_invalid_bvid(runner):
@@ -457,12 +496,15 @@ def test_user_by_uid(runner, mock_user_info, mock_relation_info):
 
 def test_user_videos_json(runner):
     videos = [{"bvid": "BV1new", "title": "New Video", "play": 123, "length": "01:23"}]
-    with patch("bili_cli.commands.common.get_credential", return_value=None), \
-         patch("bili_cli.client.get_user_videos", new_callable=AsyncMock, return_value=videos):
+    mock_cred = MagicMock()
+    with patch("bili_cli.commands.common.get_credential", return_value=mock_cred) as mock_get_cred, \
+         patch("bili_cli.client.get_user_videos", new_callable=AsyncMock, return_value=videos) as mock_get_videos:
         result = runner.invoke(cli, ["user-videos", "946974", "--json"])
         assert result.exit_code == 0
         data = json.loads(result.output)["data"]
         assert data[0]["bvid"] == "BV1new"
+        mock_get_cred.assert_called_once_with(mode="optional")
+        mock_get_videos.assert_awaited_once_with(946974, count=10, credential=mock_cred)
 
 
 def test_user_videos_invalid_max(runner):

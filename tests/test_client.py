@@ -6,7 +6,7 @@ import pytest
 from bilibili_api.exceptions import CredentialNoSessdataException, NetworkException
 
 from bili_cli import client
-from bili_cli.exceptions import AuthenticationError, BiliError, InvalidBvidError, NetworkError
+from bili_cli.exceptions import AuthenticationError, BiliError, InvalidBvidError, NetworkError, RateLimitError
 
 
 @pytest.mark.asyncio
@@ -444,3 +444,79 @@ async def test_get_video_ai_conclusion_returns_empty_for_no_pages():
         MockVideo.return_value.get_pages = AsyncMock(return_value=[])
         result = await client.get_video_ai_conclusion("BV1ABcsztEcY")
         assert result == {}
+
+
+@pytest.mark.asyncio
+async def test_get_video_info_maps_http_412_to_rate_limit():
+    with patch("bili_cli.client.video.Video") as MockVideo:
+        MockVideo.return_value.get_info = AsyncMock(side_effect=NetworkException(412, "风控拦截"))
+        with pytest.raises(RateLimitError):
+            await client.get_video_info("BV1test123")
+
+
+@pytest.mark.asyncio
+async def test_get_video_subtitle_supports_multipart_and_direct_fallback(mock_credential):
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        async def json(self, content_type=None):
+            return {"body": [{"from": 0.0, "to": 1.0, "content": "第2P字幕"}]}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, _url):
+            return FakeResp()
+
+    with patch("bili_cli.client.video.Video") as MockVideo, \
+         patch(
+             "bili_cli.client._get_player_info_direct",
+             new_callable=AsyncMock,
+             return_value={
+                 "subtitle": {
+                     "subtitles": [{"lan": "ai-zh", "subtitle_url": "//aisubtitle.hdslb.com/p2.json"}]
+                 }
+             },
+         ) as mock_direct, \
+         patch("bili_cli.client.aiohttp.ClientSession", FakeSession):
+        MockVideo.return_value.get_pages = AsyncMock(return_value=[{"cid": 1001}, {"cid": 2002}])
+        MockVideo.return_value.get_player_info = AsyncMock(return_value={"subtitle": {"subtitles": []}})
+
+        text, raw = await client.get_video_subtitle("BV1ABcsztEcY", credential=mock_credential, page=2)
+        assert text == "第2P字幕"
+        assert len(raw) == 1
+        MockVideo.return_value.get_player_info.assert_awaited_once_with(cid=2002)
+        mock_direct.assert_awaited_once_with("BV1ABcsztEcY", 2002, mock_credential)
+
+
+@pytest.mark.asyncio
+async def test_get_video_subtitle_out_of_range_page_raises():
+    with patch("bili_cli.client.video.Video") as MockVideo:
+        MockVideo.return_value.get_pages = AsyncMock(return_value=[{"cid": 1001}])
+        with pytest.raises(InvalidBvidError, match="共 1 个分P"):
+            await client.get_video_subtitle("BV1ABcsztEcY", page=2)
+
+
+def test_pick_preferred_subtitle_url_prefers_human_zh_over_ai_zh():
+    subs = [
+        {"lan": "ai-zh", "subtitle_url": "//sub.test/ai.json"},
+        {"lan": "zh-CN", "subtitle_url": "//sub.test/human.json"},
+    ]
+    assert client._pick_preferred_subtitle_url(subs) == "//sub.test/human.json"
+
+    ai_only = [{"lan": "ai-zh", "subtitle_url": "//sub.test/ai.json"}]
+    assert client._pick_preferred_subtitle_url(ai_only) == "//sub.test/ai.json"

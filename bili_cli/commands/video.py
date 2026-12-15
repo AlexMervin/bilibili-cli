@@ -19,6 +19,7 @@ from . import common
     default="timeline",
     help="字幕格式：timeline 或 srt。",
 )
+@click.option("--page", "-p", default=None, type=click.IntRange(1), help="分P页码（从 1 开始；默认读取 URL 中的 ?p=N 或第 1P）。")
 @click.option("--comments", "-c", is_flag=True, help="显示评论。")
 @click.option("--ai", is_flag=True, help="显示 AI 总结。")
 @click.option("--related", "-r", is_flag=True, help="显示相关推荐视频。")
@@ -28,6 +29,7 @@ def video(
     subtitle: bool,
     subtitle_timeline: bool,
     subtitle_format: str,
+    page: int | None,
     comments: bool,
     ai: bool,
     related: bool,
@@ -43,11 +45,12 @@ def video(
     output_format = common.resolve_output_format(as_json=as_json, as_yaml=as_yaml)
 
     bvid = common.extract_bvid_or_exit(bv_or_url)
+    resolved_page = page if page is not None else (client.extract_page(bv_or_url) or 1)
     needs_optional_cred = subtitle or subtitle_timeline or comments or ai or related
     cred = common.get_credential(mode="optional") if needs_optional_cred else None
 
     info = common.run_or_exit(
-        client.get_video_info(bvid, credential=None),
+        client.get_video_info(bvid, credential=cred),
         "获取视频信息失败",
     )
 
@@ -60,7 +63,7 @@ def video(
 
     if subtitle or subtitle_timeline:
         sub_data = common.run_optional(
-            client.get_video_subtitle(bvid, credential=cred),
+            client.get_video_subtitle(bvid, credential=cred, page=resolved_page),
             "获取字幕失败",
         )
         if sub_data is not None:
@@ -70,7 +73,7 @@ def video(
 
     if ai:
         ai_data = common.run_optional(
-            client.get_video_ai_conclusion(bvid, credential=cred),
+            client.get_video_ai_conclusion(bvid, credential=cred, page=resolved_page),
             "获取 AI 总结失败",
         )
         if ai_data is not None:

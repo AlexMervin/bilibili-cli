@@ -10,7 +10,10 @@ import asyncio
 import logging
 import os
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 from bilibili_api import comment, dynamic, favorite_list, homepage, hot, rank, search, user, video
@@ -50,6 +53,21 @@ def extract_bvid(url_or_bvid: str) -> str:
     raise InvalidBvidError(f"无法提取 BV 号: {url_or_bvid}")
 
 
+def extract_page(url_or_bvid: str) -> int | None:
+    """Extract 1-based page number from a Bilibili URL's `?p=N` parameter."""
+    parsed = urlparse(url_or_bvid)
+    if not parsed.query:
+        return None
+    values = parse_qs(parsed.query).get("p")
+    if not values:
+        return None
+    try:
+        page = int(values[0])
+    except ValueError:
+        return None
+    return page if page >= 1 else None
+
+
 def _map_api_error(action: str, exc: Exception) -> BiliError:
     """Map third-party API exceptions into stable local exception types."""
     if isinstance(exc, BiliError):
@@ -70,6 +88,9 @@ def _map_api_error(action: str, exc: Exception) -> BiliError:
         if code in {-412, 412}:
             return RateLimitError(f"{action}: {exc}")
         return BiliError(f"{action}: [{code}] {exc}")
+
+    if isinstance(exc, NetworkException) and getattr(exc, "status", None) == 412:
+        return RateLimitError(f"{action}: {exc}")
 
     if isinstance(exc, (NetworkException, ResponseException, aiohttp.ClientError, asyncio.TimeoutError)):
         return NetworkError(f"{action}: {exc}")
@@ -144,46 +165,125 @@ def _format_subtitle_srt_time(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:06.3f}".replace(".", ",")
 
 
+async def _resolve_page_cid(v: video.Video, bvid: str, page: int = 1) -> int | None:
+    """Resolve the 1-based page number to a cid, validating bounds."""
+    if page < 1:
+        raise InvalidBvidError(f"分P页码必须大于等于 1，收到: {page}")
+    pages = await _call_api("获取视频分P信息", v.get_pages())
+    if not pages:
+        logger.warning("No pages found for %s", bvid)
+        return None
+    if page > len(pages):
+        raise InvalidBvidError(f"视频 {bvid} 共 {len(pages)} 个分P，无法访问第 {page}P")
+    cid = pages[page - 1].get("cid")
+    if not cid:
+        logger.warning("No cid found for %s page %d", bvid, page)
+        return None
+    return int(cid)
+
+
+def _build_cookie_header(credential: Credential | None) -> str:
+    """Build Cookie header string from a Credential."""
+    if not credential or not credential.sessdata:
+        return ""
+    cookies = [f"SESSDATA={credential.sessdata}"]
+    if credential.bili_jct:
+        cookies.append(f"bili_jct={credential.bili_jct}")
+    if credential.buvid3:
+        cookies.append(f"buvid3={credential.buvid3}")
+    if credential.buvid4:
+        cookies.append(f"buvid4={credential.buvid4}")
+    if credential.dedeuserid:
+        cookies.append(f"DedeUserID={credential.dedeuserid}")
+    return "; ".join(cookies)
+
+
+async def _get_player_info_direct(
+    bvid: str,
+    cid: int,
+    credential: Credential,
+) -> dict[str, Any]:
+    """Direct fallback to x/player/v2 when SDK x/player/wbi/v2 omits AI subtitles."""
+    cookie_header = _build_cookie_header(credential)
+    if not cookie_header:
+        return {}
+    headers = {
+        "User-Agent": _USER_AGENT,
+        "Referer": f"https://www.bilibili.com/video/{bvid}/",
+        "Origin": "https://www.bilibili.com",
+        "Accept": "application/json, text/plain, */*",
+        "Cookie": cookie_header,
+    }
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(
+            "https://api.bilibili.com/x/player/v2",
+            params={"bvid": bvid, "cid": cid},
+            headers=headers,
+        ) as resp:
+            resp.raise_for_status()
+            payload = await resp.json(content_type=None)
+    if not isinstance(payload, dict) or payload.get("code") != 0:
+        return {}
+    data = payload.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _pick_preferred_subtitle_url(subtitle_list: list[dict[str, Any]]) -> str:
+    """Select the best subtitle URL: prefer human Chinese, then AI Chinese, then first available."""
+    human_zh = ""
+    any_zh = ""
+    first_url = ""
+    for sub in subtitle_list:
+        if not isinstance(sub, dict):
+            continue
+        url = str(sub.get("subtitle_url") or "")
+        if not url:
+            continue
+        if not first_url:
+            first_url = url
+        lan = str(sub.get("lan") or "").lower()
+        if "zh" in lan:
+            if not any_zh:
+                any_zh = url
+            if not lan.startswith("ai-") and not human_zh:
+                human_zh = url
+    return human_zh or any_zh or first_url
+
+
 async def get_video_subtitle(
-    bvid: str, credential: Credential | None = None
+    bvid: str, credential: Credential | None = None, page: int = 1
 ) -> tuple[str, list]:
-    """Fetch video subtitle content.
+    """Fetch video subtitle content for a given 1-based page.
 
     Returns (plain_text, raw_subtitle_items).
     An empty tuple element means no subtitle available.
     """
     v = video.Video(bvid=bvid, credential=credential)
 
-    # Get cid from first page
-    pages = await _call_api("获取视频分P信息", v.get_pages())
-    if not pages:
-        logger.warning("No pages found for %s", bvid)
-        return "", []
-
-    cid = pages[0].get("cid")
+    cid = await _resolve_page_cid(v, bvid, page=page)
     if not cid:
-        logger.warning("No cid found for %s", bvid)
         return "", []
 
     # Get subtitle list from player info
     player_info = await _call_api("获取播放器信息", v.get_player_info(cid=cid))
-    subtitle_info = player_info.get("subtitle", {})
+    subtitle_info = player_info.get("subtitle", {}) if isinstance(player_info, dict) else {}
+    subtitle_list = subtitle_info.get("subtitles") if isinstance(subtitle_info, dict) else None
 
-    if not subtitle_info or not subtitle_info.get("subtitles"):
+    # Fallback: some logged-in sessions receive empty subtitles from SDK wbi/v2 but succeed via x/player/v2
+    if not subtitle_list and credential and credential.sessdata:
+        try:
+            direct_info = await _get_player_info_direct(bvid, cid, credential)
+            direct_sub = direct_info.get("subtitle", {}) if isinstance(direct_info, dict) else {}
+            if isinstance(direct_sub, dict) and direct_sub.get("subtitles"):
+                subtitle_list = direct_sub["subtitles"]
+        except Exception as exc:
+            logger.debug("Direct x/player/v2 subtitle fallback failed for %s: %s", bvid, exc)
+
+    if not subtitle_list:
         return "", []
 
-    subtitle_list = subtitle_info["subtitles"]
-
-    # Prefer Chinese subtitles
-    subtitle_url = None
-    for sub in subtitle_list:
-        if "zh" in sub.get("lan", "").lower():
-            subtitle_url = sub.get("subtitle_url", "")
-            break
-
-    if not subtitle_url and subtitle_list:
-        subtitle_url = subtitle_list[0].get("subtitle_url", "")
-
+    subtitle_url = _pick_preferred_subtitle_url(subtitle_list)
     if not subtitle_url:
         return "", []
 
@@ -193,15 +293,15 @@ async def get_video_subtitle(
 
     # Download subtitle JSON
     try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout, headers=_DOWNLOAD_HEADERS) as session:
             async with session.get(subtitle_url) as resp:
                 resp.raise_for_status()
                 subtitle_data = await resp.json(content_type=None)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
         raise NetworkError(f"下载字幕失败: {e}") from e
 
-    if "body" in subtitle_data:
+    if isinstance(subtitle_data, dict) and "body" in subtitle_data:
         raw = subtitle_data["body"]
         texts = [item.get("content", "") for item in raw]
         return "\n".join(texts), raw
@@ -434,14 +534,11 @@ async def get_video_comments(
 
 
 async def get_video_ai_conclusion(
-    bvid: str, credential: Credential | None = None
+    bvid: str, credential: Credential | None = None, page: int = 1
 ) -> dict[str, Any]:
-    """Fetch AI-generated video summary."""
+    """Fetch AI-generated video summary for a given 1-based page."""
     v = video.Video(bvid=bvid, credential=credential)
-    pages = await _call_api("获取视频分P信息", v.get_pages())
-    if not pages:
-        return {}
-    cid = pages[0].get("cid")
+    cid = await _resolve_page_cid(v, bvid, page=page)
     if not cid:
         return {}
     return await _call_api("获取 AI 总结", v.get_ai_conclusion(cid=cid))
@@ -624,75 +721,434 @@ async def triple_video(bvid: str, credential: Credential) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Audio extraction
+# Audio extraction & media stream downloading
 # ---------------------------------------------------------------------------
 
 _DOWNLOAD_HEADERS = {
     "User-Agent": _USER_AGENT,
-    "Referer": "https://www.bilibili.com",
+    "Referer": "https://www.bilibili.com/",
+    "Origin": "https://www.bilibili.com",
+    "Accept": "*/*",
 }
 
+AUDIO_QUALITY_MAP: dict[str, int | None] = {
+    "64k": 30216,
+    "132k": 30232,
+    "192k": 30280,
+    "best": None,
+}
 
-async def get_audio_url(bvid: str, credential: Credential | None = None) -> str:
-    """Get the best audio stream URL for a video (DASH preferred)."""
-    from bilibili_api.video import AudioQuality, VideoDownloadURLDataDetecter
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class AudioStreamInfo:
+    """Selected audio stream metadata and candidate CDN mirror URLs."""
+
+    urls: list[str]
+    stream_type: str  # "dash_audio" | "flv_mp4"
+    quality_id: int | None = None
+    timelength_ms: int | None = None
+    is_preview: bool = False
+
+
+def _safe_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _unwrap_download_data(download_data: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap nested `video_info` payload when returned by some Bilibili playurl APIs."""
+    video_info = download_data.get("video_info")
+    if isinstance(video_info, dict):
+        return video_info
+    return download_data
+
+
+def _extract_record_urls(record: dict[str, Any]) -> list[str]:
+    """Extract deduplicated primary + backup CDN URLs from a stream record."""
+    urls: list[str] = []
+    for key in ("baseUrl", "base_url", "url"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            urls.append(val.strip())
+    for key in ("backupUrl", "backup_url"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            urls.append(val.strip())
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    urls.append(item.strip())
+
+    deduped = list(dict.fromkeys(urls))
+    # Deprioritize mcdn (PCDN) nodes when standard CDN mirrors exist, since mcdn
+    # frequently rejects or throttles CLI requests.
+    non_mcdn = [u for u in deduped if "mcdn." not in (urlparse(u).hostname or "").lower()]
+    mcdn = [u for u in deduped if "mcdn." in (urlparse(u).hostname or "").lower()]
+    return non_mcdn + mcdn if non_mcdn else deduped
+
+
+def _select_audio_stream_from_download_data(
+    download_data: dict[str, Any],
+    *,
+    max_quality: int | None = 30216,
+) -> AudioStreamInfo | None:
+    """Parse raw Bilibili playurl payload to select an audio stream and its CDN mirrors.
+
+    Bypasses bilibili-api-python's VideoDownloadURLDataDetecter.detect_best_streams(),
+    which crashes with AttributeError when video streams contain unknown codecs (#23).
+    """
+    if not isinstance(download_data, dict):
+        return None
+    data = _unwrap_download_data(download_data)
+    timelength_ms = _safe_int(data.get("timelength"))
+    is_preview = bool(data.get("is_preview"))
+
+    dash = data.get("dash")
+    if isinstance(dash, dict):
+        # Standard AAC DASH audio tracks
+        raw_audio = dash.get("audio")
+        standard_tracks: list[tuple[int, int, list[str]]] = []
+        if isinstance(raw_audio, list):
+            for rec in raw_audio:
+                if not isinstance(rec, dict):
+                    continue
+                urls = _extract_record_urls(rec)
+                if not urls:
+                    continue
+                qid = _safe_int(rec.get("id")) or 0
+                bw = _safe_int(rec.get("bandwidth")) or 0
+                standard_tracks.append((qid, bw, urls))
+
+        if standard_tracks:
+            if max_quality is not None:
+                eligible = [t for t in standard_tracks if t[0] == 0 or t[0] <= max_quality]
+                if eligible:
+                    chosen = max(eligible, key=lambda t: (t[0], t[1]))
+                else:
+                    # All available tracks exceed max_quality; pick the lightest track gracefully
+                    chosen = min(standard_tracks, key=lambda t: (t[0], t[1]))
+            else:
+                chosen = max(standard_tracks, key=lambda t: (t[0], t[1]))
+            return AudioStreamInfo(
+                urls=chosen[2],
+                stream_type="dash_audio",
+                quality_id=chosen[0] or None,
+                timelength_ms=timelength_ms,
+                is_preview=is_preview,
+            )
+
+        # Last-resort fallback: flac / dolby audio blocks if standard audio list is absent
+        for extra_key in ("flac", "dolby"):
+            block = dash.get(extra_key)
+            if not isinstance(block, dict):
+                continue
+            extra_audio = block.get("audio")
+            candidates = [extra_audio] if isinstance(extra_audio, dict) else (
+                extra_audio if isinstance(extra_audio, list) else []
+            )
+            for rec in candidates:
+                if not isinstance(rec, dict):
+                    continue
+                urls = _extract_record_urls(rec)
+                if urls:
+                    return AudioStreamInfo(
+                        urls=urls,
+                        stream_type="dash_audio",
+                        quality_id=_safe_int(rec.get("id")),
+                        timelength_ms=timelength_ms,
+                        is_preview=is_preview,
+                    )
+
+    # FLV / MP4 fallback stream (durl)
+    durl = data.get("durl")
+    if isinstance(durl, list):
+        for rec in durl:
+            if not isinstance(rec, dict):
+                continue
+            urls = _extract_record_urls(rec)
+            if urls:
+                return AudioStreamInfo(
+                    urls=urls,
+                    stream_type="flv_mp4",
+                    quality_id=None,
+                    timelength_ms=timelength_ms,
+                    is_preview=is_preview,
+                )
+
+    return None
+
+
+async def get_audio_stream_info(
+    bvid: str,
+    credential: Credential | None = None,
+    *,
+    page: int = 1,
+    max_quality: int | None = 30216,
+) -> AudioStreamInfo:
+    """Get selected audio stream metadata and candidate CDN URLs for a 1-based page."""
+    if page < 1:
+        raise InvalidBvidError(f"分P页码必须大于等于 1，收到: {page}")
 
     v = video.Video(bvid=bvid, credential=credential)
-    download_data = await _call_api("获取下载地址", v.get_download_url(page_index=0))
-    detector = VideoDownloadURLDataDetecter(download_data)
-    streams = detector.detect_best_streams(
-        audio_max_quality=AudioQuality._64K,
-        no_dolby_audio=True,
-        no_hires=True,
-    )
-
-    if detector.check_flv_mp4_stream():
-        if streams and streams[0] and hasattr(streams[0], "url"):
-            return streams[0].url
+    if page > 1:
+        cid = await _resolve_page_cid(v, bvid, page=page)
+        if not cid:
+            raise BiliError(f"无法获取第 {page}P 的视频信息")
+        download_data = await _call_api("获取下载地址", v.get_download_url(cid=cid))
     else:
-        # DASH: audio is at index 1
-        if len(streams) >= 2 and streams[1] is not None and hasattr(streams[1], "url"):
-            return streams[1].url
-        # Fallback: find any stream with audio_quality
-        for s in streams:
-            if s is not None and hasattr(s, "audio_quality"):
-                return s.url
+        download_data = await _call_api("获取下载地址", v.get_download_url(page_index=0))
+
+    stream_info = _select_audio_stream_from_download_data(download_data, max_quality=max_quality)
+    if stream_info is not None:
+        return stream_info
 
     raise BiliError("无法获取音频流（可能是会员专属视频）")
 
 
-async def download_audio(audio_url: str, output_path: str) -> int:
-    """Download audio stream to a file. Returns bytes written."""
-    timeout = aiohttp.ClientTimeout(total=300)
-    max_retries = 3
+async def get_audio_urls(
+    bvid: str,
+    credential: Credential | None = None,
+    *,
+    page: int = 1,
+    max_quality: int | None = 30216,
+) -> list[str]:
+    """Get candidate audio stream URLs (primary + CDN mirrors) for a video."""
+    info = await get_audio_stream_info(bvid, credential=credential, page=page, max_quality=max_quality)
+    return info.urls
 
-    for attempt in range(max_retries):
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(audio_url, headers=_DOWNLOAD_HEADERS) as resp:
-                    if resp.status == 200:
-                        os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-                        total_bytes = 0
-                        with open(output_path, "wb") as f:
-                            async for chunk in resp.content.iter_chunked(256 * 1024):
-                                if not chunk:
+
+async def get_audio_url(
+    bvid: str,
+    credential: Credential | None = None,
+    *,
+    page: int = 1,
+    max_quality: int | None = 30216,
+) -> str:
+    """Get the best audio stream URL for a video (DASH preferred)."""
+    urls = await get_audio_urls(bvid, credential=credential, page=page, max_quality=max_quality)
+    return urls[0]
+
+
+def _get_header_ci(headers: Mapping[str, str], name: str) -> str | None:
+    target = name.lower()
+    for key, val in headers.items():
+        if key.lower() == target:
+            return val
+    return None
+
+
+def _parse_response_range_info(
+    status: int,
+    headers: Mapping[str, str],
+    requested_start: int,
+) -> tuple[int | None, int]:
+    """Return (expected_total_bytes, effective_start_offset) for a 200/206 response."""
+    content_length_raw = _get_header_ci(headers, "Content-Length")
+    content_length = _safe_int(content_length_raw)
+
+    if status == 206:
+        content_range = _get_header_ci(headers, "Content-Range")
+        if content_range:
+            match = _CONTENT_RANGE_RE.match(content_range.strip())
+            if match:
+                start = int(match.group(1))
+                total_token = match.group(3)
+                expected_total = int(total_token) if total_token.isdigit() else None
+                if expected_total is None and start == 0 and content_length is not None:
+                    expected_total = content_length
+                return expected_total, start
+        expected_total = (requested_start + content_length) if content_length is not None else None
+        return expected_total, requested_start
+
+    # HTTP 200 always starts from byte 0
+    return content_length, 0
+
+
+async def download_audio(audio_url: str | list[str], output_path: str) -> int:
+    """Download media stream with Range header, CDN mirror fallback, resume & integrity check.
+
+    Returns total bytes written to `output_path`.
+    """
+    urls = [audio_url] if isinstance(audio_url, str) else list(dict.fromkeys(u for u in audio_url if u))
+    if not urls:
+        raise NetworkError("音频下载失败: 无可用下载地址")
+
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
+    max_rounds = 3
+    max_resume_steps = 8
+
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    part_path = f"{output_path}.part"
+    downloaded = 0
+    expected_total: int | None = None
+    last_error = "重试次数用尽"
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for round_idx in range(max_rounds):
+                for url in urls:
+                    resume_steps = 0
+                    while resume_steps < max_resume_steps:
+                        resume_steps += 1
+                        headers = {**_DOWNLOAD_HEADERS, "Range": f"bytes={downloaded}-"}
+                        try:
+                            async with session.get(url, headers=headers) as resp:
+                                if resp.status == 416:
+                                    if expected_total is not None and downloaded >= expected_total and os.path.exists(part_path):
+                                        os.replace(part_path, output_path)
+                                        return downloaded
+                                    # Reset offset and retry from byte 0
+                                    downloaded = 0
+                                    expected_total = None
+                                    last_error = "HTTP 416"
+                                    break
+
+                                if resp.status not in (200, 206):
+                                    last_error = f"HTTP {resp.status}"
+                                    logger.warning("Download HTTP %d from %s, trying fallback/retry...", resp.status, url)
+                                    break
+
+                                resp_headers = getattr(resp, "headers", None) or {}
+                                resp_total, effective_start = _parse_response_range_info(
+                                    resp.status, resp_headers, downloaded
+                                )
+                                if resp_total is not None:
+                                    expected_total = resp_total
+
+                                if effective_start == 0:
+                                    downloaded = 0
+                                    file_mode = "wb"
+                                elif effective_start == downloaded and os.path.exists(part_path):
+                                    file_mode = "ab"
+                                else:
+                                    # Unexpected range offset from mirror; restart cleanly on next attempt
+                                    downloaded = 0
+                                    expected_total = None
+                                    last_error = f"不匹配的 Content-Range 起始偏移: {effective_start}"
+                                    break
+
+                                bytes_this_resp = 0
+                                with open(part_path, file_mode) as f:
+                                    async for chunk in resp.content.iter_chunked(256 * 1024):
+                                        if not chunk:
+                                            continue
+                                        f.write(chunk)
+                                        chunk_len = len(chunk)
+                                        downloaded += chunk_len
+                                        bytes_this_resp += chunk_len
+
+                                if downloaded == 0:
+                                    last_error = "服务端返回空内容"
+                                    break
+
+                                if expected_total is not None and downloaded < expected_total:
+                                    last_error = f"下载不完整 ({downloaded}/{expected_total} 字节)"
+                                    logger.warning(
+                                        "Truncated audio download (%d/%d bytes), resuming...",
+                                        downloaded,
+                                        expected_total,
+                                    )
+                                    if bytes_this_resp == 0:
+                                        break
                                     continue
-                                f.write(chunk)
-                                total_bytes += len(chunk)
-                        return total_bytes
-                    if attempt < max_retries - 1:
-                        logger.warning("Download HTTP %d, retrying...", resp.status)
-                        await asyncio.sleep(2)
-                    else:
-                        raise NetworkError(f"音频下载失败: HTTP {resp.status}")
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            if attempt < max_retries - 1:
-                logger.warning("Download error: %s, retrying...", e)
-                await asyncio.sleep(2)
-            else:
-                raise NetworkError(f"音频下载失败: {e}") from e
 
-    raise NetworkError("音频下载失败: 重试次数用尽")
+                                os.replace(part_path, output_path)
+                                return downloaded
+                        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError) as exc:
+                            last_error = str(exc) or type(exc).__name__
+                            logger.warning("Download error from %s: %s, trying fallback/retry...", url, last_error)
+                            break
+
+                if round_idx < max_rounds - 1:
+                    await asyncio.sleep(2)
+    except Exception:
+        if os.path.exists(part_path):
+            try:
+                os.unlink(part_path)
+            except OSError:
+                pass
+        raise
+
+    if os.path.exists(part_path):
+        try:
+            os.unlink(part_path)
+        except OSError:
+            pass
+    raise NetworkError(f"音频下载失败: {last_error}")
+
+
+def remux_to_m4a(input_path: str, output_path: str) -> bool:
+    """Losslessly remux an audio stream (e.g., fragmented DASH .m4s or FLV) into a standard .m4a container.
+
+    Fixes duration misreporting in media players for raw fragmented DASH .m4s files and
+    strips video tracks if the source fell back to an FLV/MP4 stream.
+    Returns True if remux succeeded, False if PyAV is unavailable or codec cannot be stream-copied.
+    """
+    try:
+        import av as pyav
+    except ImportError:
+        return False
+
+    tmp_out = f"{output_path}.remux.m4a"
+    input_container = None
+    output_container = None
+    try:
+        input_container = pyav.open(input_path)
+        if not input_container.streams.audio:
+            return False
+        in_stream = input_container.streams.audio[0]
+
+        os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+        output_container = pyav.open(tmp_out, "w", format="ipod", options={"movflags": "+faststart"})
+        out_stream = output_container.add_stream_from_template(in_stream)
+
+        first_dts: int | None = None
+        packet_count = 0
+        for pkt in input_container.demux(in_stream):
+            if pkt.dts is None:
+                continue
+            if first_dts is None:
+                first_dts = pkt.dts
+            pkt.dts -= first_dts
+            if pkt.pts is not None:
+                pkt.pts -= first_dts
+            pkt.stream = out_stream
+            output_container.mux(pkt)
+            packet_count += 1
+
+        if packet_count == 0:
+            return False
+
+        output_container.close()
+        output_container = None
+        os.replace(tmp_out, output_path)
+        return True
+    except Exception as exc:
+        logger.debug("Lossless remux to M4A skipped (%s): %s", input_path, exc)
+        return False
+    finally:
+        if output_container is not None:
+            try:
+                output_container.close()
+            except Exception:
+                pass
+        if input_container is not None:
+            try:
+                input_container.close()
+            except Exception:
+                pass
+        if os.path.exists(tmp_out):
+            try:
+                os.unlink(tmp_out)
+            except OSError:
+                pass
 
 
 def split_audio(input_path: str, output_dir: str, segment_seconds: int = 25) -> list[str]:

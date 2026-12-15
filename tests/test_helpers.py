@@ -3,7 +3,7 @@
 import pytest
 
 from bili_cli.cli import _format_count, _format_duration
-from bili_cli.client import extract_bvid
+from bili_cli.client import extract_bvid, extract_page
 from bili_cli.exceptions import InvalidBvidError
 
 
@@ -84,3 +84,15 @@ class TestExtractBvid:
     def test_short_bvid_raises(self):
         with pytest.raises(InvalidBvidError):
             extract_bvid("BV123")
+
+
+class TestExtractPage:
+    def test_url_with_page(self):
+        assert extract_page("https://www.bilibili.com/video/BV1ABcsztEcY?p=3&t=10") == 3
+
+    def test_raw_bvid_returns_none(self):
+        assert extract_page("BV1ABcsztEcY") is None
+
+    def test_invalid_or_non_positive_page_returns_none(self):
+        assert extract_page("https://www.bilibili.com/video/BV1ABcsztEcY?p=0") is None
+        assert extract_page("https://www.bilibili.com/video/BV1ABcsztEcY?p=abc") is None
