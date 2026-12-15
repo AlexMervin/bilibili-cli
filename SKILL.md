@@ -133,7 +133,25 @@ Requires `bilibili-cli[audio]` extra (PyAV). Install with `uv tool install "bili
 bili audio BV1ABcsztEcY                 # Split to /tmp/bilibili-cli/{title}/
 bili audio BV1ABcsztEcY --segment 60    # 60s per segment
 bili audio BV1ABcsztEcY --no-split      # Full m4a file, no splitting
-bili audio BV1ABcsztEcY -o ~/data/      # Custom output directory
+bili audio BV1ABcsztEcY -p 2 -o ~/data/ # Part 2 to custom output directory
+```
+
+### Video Download
+
+Lossless video+audio muxing uses `ffmpeg` on PATH if available, or falls back to PyAV (`uv tool install "bilibili-cli[download]"`).
+
+```bash
+bili download BV1ABcsztEcY                             # Download best quality MP4
+bili download BV1ABcsztEcY -Q --yaml                   # Inspect available qualities & codecs
+bili download BV1ABcsztEcY -q 1080p --codec avc -s     # 1080P AVC + SRT subtitle
+bili download BV1ABcsztEcY -p 1-3,5 -o ./videos        # Download selected parts
+bili download BV1ABcsztEcY --all-pages -s              # Download all parts + subtitles
+bili download "https://space.bilibili.com/946974/lists/2046621?type=season"  # Download a collection directly
+bili download BV1be41127ft --collection -q 1080p       # Download the full collection a video belongs to
+bili download --from-collection 2046621 -o ./videos    # Download collection by season ID
+bili download -i urls.txt -q 1080p -o ./batch          # Batch download from file
+bili download --from-user 946974 --max 5 -q 1080p      # Batch download UP's latest videos
+bili download --from-fav 123456 --max 10               # Batch download favorite folder
 ```
 
 ### Interactions (require login)

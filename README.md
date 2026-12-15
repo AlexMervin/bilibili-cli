@@ -28,6 +28,7 @@ A terminal-first Bilibili CLI for humans and AI agents — browse videos, subtit
 ## Features
 
 - 🎬 **Video** — details, subtitles, AI summary, comments, related videos
+- ⬇️ **Download** — full video download with quality/codec selection, lossless muxing (ffmpeg / PyAV), subtitles, multi-part ranges, and batch mode
 - 🎵 **Audio** — extract audio and split into ASR-ready WAV segments
 - 👤 **User** — profile, video list, following list
 - 🔍 **Search** — search users or videos by keyword
@@ -140,7 +141,20 @@ bili history                            # Watch history
 bili audio BV1ABcsztEcY                 # Download + split into 25s WAV segments
 bili audio BV1ABcsztEcY --segment 60    # 60s per segment
 bili audio BV1ABcsztEcY --no-split      # Full m4a, no splitting
-bili audio BV1ABcsztEcY -o ~/data/      # Custom output directory
+bili audio BV1ABcsztEcY -p 2 -o ~/data/ # Part 2 to custom directory
+
+# Full video download
+bili download BV1ABcsztEcY                             # Best quality MP4
+bili download BV1ABcsztEcY -Q                          # List available qualities, codecs & audio tracks
+bili download BV1ABcsztEcY -q 1080p --codec avc -s     # 1080P AVC + SRT subtitle sidecar
+bili download BV1ABcsztEcY -p 1-3,5 -o ./videos        # Download selected parts
+bili download BV1ABcsztEcY --all-pages --subtitle      # Download all parts with subtitles
+bili download "https://space.bilibili.com/946974/lists/2046621?type=season"  # Download a collection directly
+bili download BV1be41127ft --collection -q 1080p       # Download the entire collection of a video
+bili download --from-collection 2046621 -o ./videos    # Download collection by season ID
+bili download -i urls.txt -q 1080p -o ./batch          # Batch download from file
+bili download --from-user 946974 --max 5 -q 1080p      # Batch download UP's latest 5 videos
+bili download --from-fav 123456 --max 10               # Batch download favorite folder
 
 # Interactions
 bili like BV1ABcsztEcY                  # Like
@@ -252,6 +266,7 @@ Structured error codes: `not_authenticated`, `permission_denied`, `invalid_input
 ## 功能特性
 
 - 🎬 **视频** — 详情、字幕、AI 总结、评论、相关推荐
+- ⬇️ **视频下载** — 完整视频下载，支持画质/编码选择、无损音视频混流（ffmpeg / PyAV）、字幕导出/内嵌、分 P 范围选择与批量下载
 - 🎵 **音频** — 提取视频音频，切分为语音识别 (ASR) 可用的 WAV 片段
 - 👤 **用户** — UP 主资料、视频列表、关注列表
 - 🔍 **搜索** — 按关键词搜索用户或视频
@@ -362,7 +377,20 @@ bili history                            # 观看历史
 bili audio BV1ABcsztEcY                 # 下载并切分为 25 秒 WAV 片段
 bili audio BV1ABcsztEcY --segment 60    # 每段 60 秒
 bili audio BV1ABcsztEcY --no-split      # 完整 m4a，不切分
-bili audio BV1ABcsztEcY -o ~/data/      # 自定义输出目录
+bili audio BV1ABcsztEcY -p 2 -o ~/data/ # 第 2P 到自定义输出目录
+
+# 完整视频下载
+bili download BV1ABcsztEcY                             # 最高画质 MP4（自动无损混流）
+bili download BV1ABcsztEcY -Q                          # 查看可用画质、编码与音轨
+bili download BV1ABcsztEcY -q 1080p --codec avc -s     # 指定 1080P AVC + 下载 SRT 字幕
+bili download BV1ABcsztEcY -p 1-3,5 -o ./videos        # 下载指定分P范围
+bili download BV1ABcsztEcY --all-pages --subtitle      # 下载全部分P与字幕
+bili download "https://space.bilibili.com/946974/lists/2046621?type=season"  # 直接下载整个合集
+bili download BV1be41127ft --collection -q 1080p       # 下载该视频所属的整个合集
+bili download --from-collection 2046621 -o ./videos    # 按合集 ID 下载整个合集
+bili download -i urls.txt -q 1080p -o ./batch          # 从文本文件批量下载
+bili download --from-user 946974 --max 5 -q 1080p      # 批量下载 UP 主最新 5 条投稿
+bili download --from-fav 123456 --max 10               # 批量下载收藏夹视频
 
 # 互动
 bili like BV1ABcsztEcY                  # 点赞

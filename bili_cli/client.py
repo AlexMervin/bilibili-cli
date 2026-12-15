@@ -10,13 +10,13 @@ import asyncio
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
-from bilibili_api import comment, dynamic, favorite_list, homepage, hot, rank, search, user, video
+from bilibili_api import channel_series, comment, dynamic, favorite_list, homepage, hot, rank, search, user, video
 from bilibili_api.exceptions import (
     ApiException,
     CredentialNoBiliJctException,
@@ -419,6 +419,238 @@ async def get_favorite_videos(
             media_id=fav_id, page=page, credential=credential
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Collections (合集 season & 视频列表 series)
+# ---------------------------------------------------------------------------
+
+
+async def _fetch_channel_collection_once(
+    collection_id: int,
+    *,
+    uid: int | None,
+    kind: str,
+    max_count: int | None,
+    credential: Credential | None,
+) -> dict[str, Any]:
+    """Fetch paginated items from a single Bilibili season or series collection."""
+    series_type = (
+        channel_series.ChannelSeriesType.SEASON
+        if kind == "season"
+        else channel_series.ChannelSeriesType.SERIES
+    )
+    cs = channel_series.ChannelSeries(
+        uid=uid if uid is not None else -1,
+        type_=series_type,
+        id_=collection_id,
+        credential=credential,
+    )
+
+    resolved_uid = uid
+    title = ""
+    if resolved_uid is None:
+        meta = await _call_api("获取合集信息", cs.get_meta())
+        if isinstance(meta, dict):
+            title = str(meta.get("title") or meta.get("name") or "")
+            mid_raw = meta.get("mid") or (meta.get("upper") or {}).get("mid")
+            resolved_uid = _safe_int(mid_raw)
+
+    items: list[dict[str, Any]] = []
+    seen_bvids: set[str] = set()
+    page_num = 1
+    page_size = 100
+    total = 0
+
+    while True:
+        ps = page_size
+        if max_count is not None:
+            remaining = max_count - len(items)
+            if remaining <= 0:
+                break
+            ps = min(page_size, remaining)
+
+        data = await _call_api(
+            "获取合集视频列表",
+            cs.get_videos(pn=page_num, ps=ps),
+        )
+        if not isinstance(data, dict):
+            break
+
+        meta_block = data.get("meta")
+        if isinstance(meta_block, dict):
+            if not title:
+                title = str(meta_block.get("title") or meta_block.get("name") or "")
+            if resolved_uid is None:
+                resolved_uid = _safe_int(meta_block.get("mid"))
+
+        page_info = data.get("page")
+        if isinstance(page_info, dict):
+            total = _safe_int(page_info.get("total")) or total
+
+        archives = data.get("archives") or []
+        if not archives:
+            break
+
+        added_this_page = 0
+        for arc in archives:
+            if not isinstance(arc, dict):
+                continue
+            bvid = str(arc.get("bvid") or "")
+            if not bvid or bvid in seen_bvids:
+                continue
+            seen_bvids.add(bvid)
+            items.append(
+                {
+                    "bvid": bvid,
+                    "aid": _safe_int(arc.get("aid")) or 0,
+                    "title": str(arc.get("title") or ""),
+                    "duration": _safe_int(arc.get("duration")) or 0,
+                }
+            )
+            added_this_page += 1
+            if max_count is not None and len(items) >= max_count:
+                break
+
+        if max_count is not None and len(items) >= max_count:
+            break
+        if total and len(items) >= total:
+            break
+        if added_this_page == 0 or len(archives) < ps:
+            break
+        page_num += 1
+        if page_num > 50:
+            break
+
+    return {
+        "id": collection_id,
+        "kind": kind,
+        "title": title or f"collection_{collection_id}",
+        "uid": resolved_uid,
+        "total": total or len(items),
+        "items": items,
+    }
+
+
+async def get_collection_videos(
+    collection_id: int,
+    *,
+    uid: int | None = None,
+    kind: str = "season",
+    max_count: int | None = None,
+    credential: Credential | None = None,
+) -> dict[str, Any]:
+    """Fetch videos belonging to a Bilibili collection (合集 season or 视频列表 series).
+
+    When `kind == "auto"`, tries `season` first and falls back to `series`.
+    """
+    normalized_kind = kind.strip().lower()
+    if normalized_kind not in {"season", "series", "auto"}:
+        raise InvalidBvidError(f"不支持的合集类型: {kind}（可选: season / series / auto）")
+
+    if normalized_kind != "auto":
+        return await _fetch_channel_collection_once(
+            collection_id,
+            uid=uid,
+            kind=normalized_kind,
+            max_count=max_count,
+            credential=credential,
+        )
+
+    last_exc: Exception | None = None
+    for candidate in ("season", "series"):
+        try:
+            result = await _fetch_channel_collection_once(
+                collection_id,
+                uid=uid,
+                kind=candidate,
+                max_count=max_count,
+                credential=credential,
+            )
+            if result["items"]:
+                return result
+        except BiliError as exc:
+            last_exc = exc
+            logger.debug("Collection lookup as %s failed for id=%s: %s", candidate, collection_id, exc)
+
+    if last_exc is not None:
+        raise last_exc
+    return {
+        "id": collection_id,
+        "kind": "season",
+        "title": f"collection_{collection_id}",
+        "uid": uid,
+        "total": 0,
+        "items": [],
+    }
+
+
+async def get_video_collection(
+    bvid: str,
+    *,
+    max_count: int | None = None,
+    credential: Credential | None = None,
+) -> dict[str, Any]:
+    """Resolve the ugc_season合集 that a video belongs to and return all its episodes."""
+    info = await get_video_info(bvid, credential=credential)
+    ugc_season = info.get("ugc_season")
+    if not isinstance(ugc_season, dict):
+        raise NotFoundError(f"视频 {bvid} 不属于任何合集")
+
+    season_id = _safe_int(ugc_season.get("id")) or 0
+    title = str(ugc_season.get("title") or f"season_{season_id or bvid}")
+    uid = _safe_int(ugc_season.get("mid"))
+
+    items: list[dict[str, Any]] = []
+    seen_bvids: set[str] = set()
+    sections = ugc_season.get("sections")
+    if isinstance(sections, list):
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
+            episodes = section.get("episodes")
+            if not isinstance(episodes, list):
+                continue
+            for ep in episodes:
+                if not isinstance(ep, dict):
+                    continue
+                ep_bvid = str(ep.get("bvid") or "")
+                if not ep_bvid or ep_bvid in seen_bvids:
+                    continue
+                seen_bvids.add(ep_bvid)
+                arc_raw = ep.get("arc")
+                arc: dict[str, Any] = arc_raw if isinstance(arc_raw, dict) else {}
+                items.append(
+                    {
+                        "bvid": ep_bvid,
+                        "aid": _safe_int(ep.get("aid") or arc.get("aid")) or 0,
+                        "title": str(ep.get("title") or arc.get("title") or ""),
+                        "duration": _safe_int(arc.get("duration")) or 0,
+                    }
+                )
+                if max_count is not None and len(items) >= max_count:
+                    break
+            if max_count is not None and len(items) >= max_count:
+                break
+
+    if not items and season_id:
+        return await get_collection_videos(
+            season_id,
+            uid=uid,
+            kind="season",
+            max_count=max_count,
+            credential=credential,
+        )
+
+    total = _safe_int(ugc_season.get("ep_count")) or len(items)
+    return {
+        "id": season_id,
+        "kind": "season",
+        "title": title,
+        "uid": uid,
+        "total": total,
+        "items": items,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -971,14 +1203,21 @@ def _parse_response_range_info(
     return content_length, 0
 
 
-async def download_audio(audio_url: str | list[str], output_path: str) -> int:
-    """Download media stream with Range header, CDN mirror fallback, resume & integrity check.
+async def download_media_stream(
+    media_url: str | list[str],
+    output_path: str,
+    *,
+    label: str = "媒体",
+    progress_callback: Callable[[int, int | None], None] | None = None,
+) -> int:
+    """Download a Bilibili media stream with Range header, CDN mirror fallback, resume & integrity check.
 
+    Calls optional `progress_callback(downloaded_bytes, expected_total_bytes)` as chunks arrive.
     Returns total bytes written to `output_path`.
     """
-    urls = [audio_url] if isinstance(audio_url, str) else list(dict.fromkeys(u for u in audio_url if u))
+    urls = [media_url] if isinstance(media_url, str) else list(dict.fromkeys(u for u in media_url if u))
     if not urls:
-        raise NetworkError("音频下载失败: 无可用下载地址")
+        raise NetworkError(f"{label}下载失败: 无可用下载地址")
 
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
     max_rounds = 3
@@ -1003,6 +1242,8 @@ async def download_audio(audio_url: str | list[str], output_path: str) -> int:
                                 if resp.status == 416:
                                     if expected_total is not None and downloaded >= expected_total and os.path.exists(part_path):
                                         os.replace(part_path, output_path)
+                                        if progress_callback is not None:
+                                            progress_callback(downloaded, expected_total)
                                         return downloaded
                                     # Reset offset and retry from byte 0
                                     downloaded = 0
@@ -1034,6 +1275,9 @@ async def download_audio(audio_url: str | list[str], output_path: str) -> int:
                                     last_error = f"不匹配的 Content-Range 起始偏移: {effective_start}"
                                     break
 
+                                if progress_callback is not None:
+                                    progress_callback(downloaded, expected_total)
+
                                 bytes_this_resp = 0
                                 with open(part_path, file_mode) as f:
                                     async for chunk in resp.content.iter_chunked(256 * 1024):
@@ -1043,6 +1287,8 @@ async def download_audio(audio_url: str | list[str], output_path: str) -> int:
                                         chunk_len = len(chunk)
                                         downloaded += chunk_len
                                         bytes_this_resp += chunk_len
+                                        if progress_callback is not None:
+                                            progress_callback(downloaded, expected_total)
 
                                 if downloaded == 0:
                                     last_error = "服务端返回空内容"
@@ -1051,7 +1297,8 @@ async def download_audio(audio_url: str | list[str], output_path: str) -> int:
                                 if expected_total is not None and downloaded < expected_total:
                                     last_error = f"下载不完整 ({downloaded}/{expected_total} 字节)"
                                     logger.warning(
-                                        "Truncated audio download (%d/%d bytes), resuming...",
+                                        "Truncated %s download (%d/%d bytes), resuming...",
+                                        label,
                                         downloaded,
                                         expected_total,
                                     )
@@ -1081,7 +1328,22 @@ async def download_audio(audio_url: str | list[str], output_path: str) -> int:
             os.unlink(part_path)
         except OSError:
             pass
-    raise NetworkError(f"音频下载失败: {last_error}")
+    raise NetworkError(f"{label}下载失败: {last_error}")
+
+
+async def download_audio(
+    audio_url: str | list[str],
+    output_path: str,
+    *,
+    progress_callback: Callable[[int, int | None], None] | None = None,
+) -> int:
+    """Download audio stream to a file. Returns bytes written."""
+    return await download_media_stream(
+        audio_url,
+        output_path,
+        label="音频",
+        progress_callback=progress_callback,
+    )
 
 
 def remux_to_m4a(input_path: str, output_path: str) -> bool:
